@@ -256,6 +256,9 @@ pub enum Answers {
     /// took. Each connection is delayed on its own task, so the accept loop never blocks and the
     /// delay reaches health probes as well, exactly as a starved host delays everything.
     Slow(Duration),
+    /// Every connection gets the method reply, and the request is recorded and then closed with
+    /// no reply - how an `ssh -D` or `ssh -R` dynamic forward refuses a destination it cannot open.
+    HangsUp,
 }
 
 fn serve_socks5(
@@ -297,6 +300,11 @@ fn serve_socks5(
                     tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _served = socks5(stream, requests).await;
+                    });
+                }
+                Answers::HangsUp => {
+                    tokio::spawn(async move {
+                        let _hung_up = requested(stream, requests).await;
                     });
                 }
             }
@@ -399,7 +407,17 @@ impl StubSocks5 {
     }
 }
 
-async fn socks5(mut stream: TcpStream, requests: Arc<Mutex<Vec<SocksRequest>>>) -> io::Result<()> {
+async fn socks5(stream: TcpStream, requests: Arc<Mutex<Vec<SocksRequest>>>) -> io::Result<()> {
+    let mut stream = requested(stream, requests).await?;
+    stream.write_all(&GRANTED).await?;
+    echo(stream).await
+}
+
+/// Answers the method selection and records the request that follows, writing no reply to it.
+async fn requested(
+    mut stream: TcpStream,
+    requests: Arc<Mutex<Vec<SocksRequest>>>,
+) -> io::Result<TcpStream> {
     let mut greeting = [0u8; 2];
     stream.read_exact(&mut greeting).await?;
     let [_version, methods] = greeting;
@@ -429,7 +447,12 @@ async fn socks5(mut stream: TcpStream, requests: Arc<Mutex<Vec<SocksRequest>>>) 
             stream.read_exact(&mut octets).await?;
             Ipv6Addr::from(octets).to_string()
         }
-        _ => return Ok(()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("address type {atyp:#04x} is not SOCKS5"),
+            ));
+        }
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
@@ -438,8 +461,7 @@ async fn socks5(mut stream: TcpStream, requests: Arc<Mutex<Vec<SocksRequest>>>) 
         .lock()
         .unwrap()
         .push(SocksRequest { atyp, host, port });
-    stream.write_all(&GRANTED).await?;
-    echo(stream).await
+    Ok(stream)
 }
 
 async fn echo(mut stream: TcpStream) -> io::Result<()> {

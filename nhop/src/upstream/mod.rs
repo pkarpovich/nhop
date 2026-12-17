@@ -10,12 +10,15 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use nhop_ipc::{EffectiveHop, HealthState, Host, Port, RuleClass, UpstreamAddr};
 use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_socks::IntoTargetAddr;
 use tokio_socks::tcp::Socks5Stream;
 
 use crate::daemon::state::{LOAD_TIMEOUT, LiveUpstream};
@@ -384,7 +387,7 @@ async fn through(
     let Host(host) = host;
     let Port(port) = port;
     let budget = budget.allowance();
-    let dialling = Socks5Stream::connect(upstream, (host.as_str(), port));
+    let dialling = negotiated(upstream, (host.as_str(), port));
     let Ok(dialled) = tokio::time::timeout(budget, dialling).await else {
         return Err(DialFailure::Upstream(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -394,15 +397,121 @@ async fn through(
             ),
         )));
     };
-    let dialled = match dialled {
-        Ok(dialled) => dialled,
-        Err(failure) => return Err(failed_dial(failure)),
-    };
-    let dialled = dialled.into_inner();
+    let dialled = dialled?;
     if let Err(failure) = keep_alive(&dialled) {
         tracing::warn!(keepalive_error = %failure, "an upstream relay socket carries no tcp keepalive");
     }
     Ok(dialled)
+}
+
+/// Opens a SOCKS5 `CONNECT` to `target` through the upstream and hands back the relay socket.
+///
+/// The target is converted before the socket is opened, so a target SOCKS5 cannot carry never
+/// touches the upstream.
+async fn negotiated<'t>(
+    upstream: SocketAddr,
+    target: impl IntoTargetAddr<'t>,
+) -> Result<TcpStream, DialFailure> {
+    let target = match target.into_target_addr() {
+        Ok(target) => target,
+        Err(failure) => return Err(failed_dial(failure, Heard::Nothing)),
+    };
+    let stream = match TcpStream::connect(upstream).await {
+        Ok(stream) => stream,
+        Err(failure) => return Err(DialFailure::Upstream(failure)),
+    };
+    let mut counted = Counted {
+        stream,
+        received: 0,
+    };
+    let refused = Socks5Stream::connect_with_socket(&mut counted, target)
+        .await
+        .err();
+    let Counted { stream, received } = counted;
+    match refused {
+        None => Ok(stream),
+        Some(failure) => Err(failed_dial(failure, Heard::after(received))),
+    }
+}
+
+/// The length of the SOCKS5 method selection reply: a version byte and the chosen method.
+const METHOD_REPLY_LEN: usize = 2;
+
+/// How far into the SOCKS5 exchange the upstream answered before a dial failed.
+#[derive(Clone, Copy, Debug)]
+enum Heard {
+    /// Not even the method reply, so the upstream never showed that it speaks SOCKS5.
+    Nothing,
+    /// The method reply at least, so a hang-up after it is about the request.
+    Method,
+}
+
+impl Heard {
+    fn after(received: usize) -> Self {
+        if received < METHOD_REPLY_LEN {
+            Heard::Nothing
+        } else {
+            Heard::Method
+        }
+    }
+}
+
+/// The upstream end of a SOCKS5 dial, counting the bytes the upstream sent back.
+///
+/// tokio-socks reports a closed connection as a bare `UnexpectedEof` wherever in the exchange it
+/// came, and the two places mean opposite things. Before the method reply the upstream never spoke
+/// SOCKS5 at all. After it, the upstream accepted the client and then hung up on the request, and
+/// that is how an `ssh -D` or `ssh -R` dynamic forward refuses a destination it cannot open:
+/// OpenSSH closes the channel and writes no reply. The probe asks for the upstream's own address,
+/// which the far end of such a tunnel usually cannot reach, so reading the hang-up as a dead
+/// upstream holds a working tunnel down for good.
+struct Counted {
+    stream: TcpStream,
+    received: usize,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Self { stream, received } = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(stream).poll_read(cx, buf);
+        *received += buf.filled().len() - before;
+        polled
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let Self {
+            stream,
+            received: _,
+        } = self.get_mut();
+        Pin::new(stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Self {
+            stream,
+            received: _,
+        } = self.get_mut();
+        Pin::new(stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Self {
+            stream,
+            received: _,
+        } = self.get_mut();
+        Pin::new(stream).poll_shutdown(cx)
+    }
 }
 
 /// Splits a dial failure by whether the upstream answered at all.
@@ -420,7 +529,10 @@ async fn through(
 /// a host past the 255-byte SOCKS5 domain limit - which a client can put in a `CONNECT` line - is
 /// rejected in this process with the upstream untouched. Reading that as a reply would let one
 /// request declare a dead upstream alive, so it writes no verdict at all.
-fn failed_dial(failure: tokio_socks::Error) -> DialFailure {
+///
+/// A connection closed after the method reply is a refusal too, for the reason on [`Counted`].
+/// Any other I/O failure, and a close before that reply, leaves the upstream unproven.
+fn failed_dial(failure: tokio_socks::Error, heard: Heard) -> DialFailure {
     match failure {
         tokio_socks::Error::GeneralSocksServerFailure
         | tokio_socks::Error::ConnectionNotAllowedByRuleset
@@ -436,8 +548,8 @@ fn failed_dial(failure: tokio_socks::Error) -> DialFailure {
         tokio_socks::Error::InvalidTargetAddress(_) => {
             DialFailure::Unsent(io::Error::other(failure))
         }
-        tokio_socks::Error::Io(_)
-        | tokio_socks::Error::ParseError(_)
+        tokio_socks::Error::Io(cause) => hung_up(cause, heard),
+        tokio_socks::Error::ParseError(_)
         | tokio_socks::Error::ProxyServerUnreachable
         | tokio_socks::Error::InvalidResponseVersion
         | tokio_socks::Error::NoAcceptableAuthMethods
@@ -451,6 +563,18 @@ fn failed_dial(failure: tokio_socks::Error) -> DialFailure {
         | tokio_socks::Error::InvalidUserIdAuthFailure => {
             DialFailure::Upstream(io::Error::other(failure))
         }
+    }
+}
+
+fn hung_up(cause: io::Error, heard: Heard) -> DialFailure {
+    let kind = cause.kind();
+    let failure = io::Error::other(tokio_socks::Error::Io(cause));
+    match heard {
+        Heard::Nothing => DialFailure::Upstream(failure),
+        Heard::Method => match kind {
+            io::ErrorKind::UnexpectedEof => DialFailure::Destination(failure),
+            _ => DialFailure::Upstream(failure),
+        },
     }
 }
 
@@ -604,13 +728,13 @@ fn advance(
 /// nothing on that port, a ruleset denying loopback destinations - would otherwise wait on a real
 /// dial to leave [`HealthState::Down`], and a `prefer` rule never makes one while it is down.
 async fn probe(upstream: SocketAddr) -> HealthState {
-    let handshake = Socks5Stream::connect(upstream, upstream);
+    let handshake = negotiated(upstream, upstream);
     let Ok(reached) = tokio::time::timeout(PROBE_TIMEOUT, handshake).await else {
         return HealthState::Down;
     };
     let failure = match reached {
         Ok(_reached) => return HealthState::Up,
-        Err(failure) => failed_dial(failure),
+        Err(failure) => failure,
     };
     match failure {
         DialFailure::Destination(_answered) => HealthState::Up,
@@ -764,6 +888,45 @@ mod tests {
                     return;
                 };
                 held.push(stream);
+            }
+        });
+        addr
+    }
+
+    /// An upstream that reads the greeting and hangs up once it has said `heard`: with
+    /// [`Heard::Method`] it also chooses a method and reads the request before closing.
+    ///
+    /// The request is read whole, as the IPv4 `CONNECT` a probe sends: a socket closed with
+    /// unread bytes resets the connection instead of closing it, and a reset is a different
+    /// failure.
+    async fn upstream_hanging_up(heard: Heard) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _peer)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 2];
+                    let Ok(_read) = stream.read_exact(&mut greeting).await else {
+                        return;
+                    };
+                    let [_version, methods] = greeting;
+                    let mut offered = vec![0u8; usize::from(methods)];
+                    let Ok(_read) = stream.read_exact(&mut offered).await else {
+                        return;
+                    };
+                    match heard {
+                        Heard::Nothing => return,
+                        Heard::Method => {}
+                    }
+                    let Ok(()) = stream.write_all(&NO_AUTH).await else {
+                        return;
+                    };
+                    let mut request = [0u8; 10];
+                    let _read = stream.read_exact(&mut request).await;
+                });
             }
         });
         addr
@@ -1427,6 +1590,36 @@ mod tests {
     #[tokio::test]
     async fn a_probe_against_a_closed_port_leaves_the_verdict_down() {
         assert_eq!(probe(closed_port().await).await, HealthState::Down);
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_upstream_hangs_up_on_after_the_method_reply_flips_the_verdict_up() {
+        let upstream = upstream_hanging_up(Heard::Method).await;
+
+        assert_eq!(probe(upstream).await, HealthState::Up);
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_upstream_hangs_up_on_before_the_method_reply_leaves_the_verdict_down() {
+        let upstream = upstream_hanging_up(Heard::Nothing).await;
+
+        assert_eq!(probe(upstream).await, HealthState::Down);
+    }
+
+    #[tokio::test]
+    async fn a_reset_after_the_method_reply_is_still_an_upstream_failure() {
+        let failure = failed_dial(
+            tokio_socks::Error::Io(io::ErrorKind::ConnectionReset.into()),
+            Heard::Method,
+        );
+
+        match failure {
+            DialFailure::Upstream(_failure) => (),
+            DialFailure::Destination(answered) => {
+                panic!("only a clean close is a refusal, got {answered}")
+            }
+            DialFailure::Unsent(local) => panic!("the dial was made, got {local}"),
+        }
     }
 
     #[tokio::test]

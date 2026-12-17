@@ -76,7 +76,10 @@ The whole tree obeys these; a change that breaks one reads as foreign.
   raised before it opened a socket - `InvalidTargetAddress`, which a client
   reaches with a host past the 255-byte SOCKS5 domain limit - and it writes no
   verdict at all, since reading it as a reply would let one request declare a
-  dead upstream alive.
+  dead upstream alive. A clean close after the method reply is a `Destination`
+  failure, not an I/O one: `negotiated` dials through `Counted`, which counts
+  the bytes the upstream sent, because an `ssh -D`/`-R` dynamic forward refuses
+  a destination by closing the channel with no reply.
 - **`require` is gated only by the absence of an upstream.** `required()`
   refuses before the network, against `NO_UPSTREAM`, only when the published
   list is empty, and otherwise dials the selected entry - the first while none
