@@ -336,7 +336,10 @@ off a connection made then can cost the full 10 second
 **Up means the proxy answers, not that the network behind it works.** A probe
 asks an entry to connect to its own address and counts any reply as `up`, and a
 real dial that fails at the destination proves the proxy is serving, so it
-counts as `up` too. An
+counts as `up` too. A connection the proxy closes after it chose an auth
+method, with no reply to the request, is such a reply: an `ssh -D` or `ssh -R`
+dynamic forward refuses a destination it cannot open that way. A close before
+the method reply, or a reset, still counts as `down`. An
 entry whose SOCKS server is alive but whose own path into the remote network is
 down therefore stays `up`, its dials fail at the destination, and no failover
 happens even though the fallback would serve them.

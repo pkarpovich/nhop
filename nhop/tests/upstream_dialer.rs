@@ -231,6 +231,40 @@ async fn the_verdict_flips_up_once_the_upstream_answers_a_probe() {
 }
 
 #[tokio::test]
+async fn an_upstream_that_hangs_up_on_the_probe_request_flips_the_verdict_up() {
+    let stub = StubSocks5::answering(Answers::HangsUp).await;
+    let published = published(stub.addr());
+    let health = verdict_of(&published);
+    let _hop = UpstreamHop::start(published, EAGER, SNAPPY, RETURN_HOLD);
+
+    await_state(&health, HealthState::Up, Duration::from_secs(5)).await;
+
+    assert!(
+        stub.requests().len() >= 2,
+        "the verdict must not move on one probe: {:?}",
+        stub.requests()
+    );
+}
+
+#[tokio::test]
+async fn a_require_dial_the_upstream_hangs_up_on_leaves_the_verdict_up() {
+    let stub = StubSocks5::answering(Answers::HangsUp).await;
+    let published = seeded(stub.addr(), HealthState::Up);
+    let health = verdict_of(&published);
+    let hop = UpstreamHop::start(published, PATIENT, PATIENT, RETURN_HOLD);
+    let (host, port) = named(closed_port().await);
+
+    let failure = dial(&hop, &host, port, require(2)).await.unwrap_err();
+
+    assert!(
+        UpstreamDown::carried_by(&failure).is_none(),
+        "an upstream that chose a method and then hung up refused the destination: {failure}"
+    );
+    assert_eq!(health.state(), HealthState::Up);
+    assert_eq!(stub.client_dials().len(), 1);
+}
+
+#[tokio::test]
 async fn a_probe_is_sent_while_the_verdict_is_up() {
     let stub = StubSocks5::start().await;
     let _hop = UpstreamHop::start(
